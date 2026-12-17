@@ -21,7 +21,14 @@ from sglang.srt.utils.device import tensor_from_pointer
 from .protocol import UnsupportedQuantForIPCError, send_msg
 from .schema import SnapshotManifest, StorageMeta
 from .vmm_driver import CudaVmmDriver, HipVmmDriver
-from .vmm_layout import pack_slot, plan_vmm_pack, validate_vmm_layout, view_from_entry
+from .vmm_layout import (
+    VmmLayout,
+    VmmSlot,
+    pack_slot,
+    plan_vmm_pack,
+    validate_vmm_layout,
+    view_from_entry,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -355,6 +362,8 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         self._handles: List[Any] = []  # daemon: retained handles to export
         self._alloc_sizes: List[int] = []
         self._alloc_offsets: List[int] = []  # allocation starts in the reservation
+        # Bound borrowed byte views to actual slots, never to allocation padding.
+        self._mapped_slots: Optional[set[tuple[int, int, int]]] = None
         # Engine: one storage per slot, so aliases share it.
         self._storages: Dict[Tuple[int, int, int], torch.UntypedStorage] = {}
         self.exported_bytes = 0
@@ -389,10 +398,9 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
 
         Consumes the source mapping; each slot retains its source storages until
         copied. The caller releases the model and other source owners first so
-        copied originals can be reclaimed before the next allocation. Partial
-        packing failures leave the daemon unusable and it exits.
+        copied originals can be reclaimed before the next allocation.
         """
-        if self._reservation is not None:
+        if self._reservation is not None or self._mapped_slots is not None:
             raise RuntimeError("vmm_fd state was already exported")
         tic = time.perf_counter()
         plan = plan_vmm_pack(
@@ -403,6 +411,7 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         )
         state_tensors.clear()
         if not plan.alloc_sizes:
+            self._mapped_slots = set()
             return plan.entries
         # Hand back what torch still caches (e.g. from the released model), so
         # that the free memory read here is what the first allocation can use.
@@ -410,38 +419,12 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         free_bytes, _ = torch.cuda.mem_get_info(self._device)
         self._log_pack_plan(plan, free_bytes)
 
-        offsets = _prefix_offsets(plan.alloc_sizes)
-        self._reservation = self._driver.reserve(
-            sum(plan.alloc_sizes),
-            self._prop,
-            self._device.index,
-            self._granularity,
-        )
-        slots_by_alloc = [[] for _ in plan.alloc_sizes]
-        for slot in plan.slots:
-            slots_by_alloc[slot.alloc_index].append(slot)
-        for alloc_index, size in enumerate(plan.alloc_sizes):
-            slots = slots_by_alloc[alloc_index]
-            self._driver.prepare_allocation(self._device, size, slots)
-            self._handles.append(
-                self._reservation.map(offsets[alloc_index], size, retain_handle=True)
-            )
-            alloc_base = self._reservation.base + offsets[alloc_index]
-            for slot in slots:
-                dst = tensor_from_pointer(
-                    alloc_base + slot.offset,
-                    slot.nbytes,
-                    device_id=self._device.index,
-                )
-                pack_slot(slot, dst)
-            # Wait for the copies, then hand the replaced originals back to
-            # the driver so that they can back the next allocation.
-            torch.cuda.synchronize(self._device)
-            torch.cuda.empty_cache()
-
-        self._alloc_sizes = list(plan.alloc_sizes)
-        self._alloc_offsets = offsets
-        self.exported_bytes = sum(plan.alloc_sizes)
+        self._allocate(plan.alloc_sizes, plan.slots)
+        self._mapped_slots = {
+            (slot.alloc_index, slot.offset, slot.nbytes)
+            for slot in plan.slots
+            if slot.nbytes
+        }
         logger.info(
             "[weight_cache] vmm_fd: packed %d tensors (%d storages) into %d "
             "allocation(s), %.2f GiB, in %.2fs",
@@ -452,6 +435,100 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
             time.perf_counter() - tic,
         )
         return plan.entries
+
+    def _allocate(
+        self, sizes: Sequence[int], pack_slots: Sequence[VmmSlot] = ()
+    ) -> None:
+        """Create exportable allocations, optionally packing one at a time."""
+        if not sizes:
+            return
+        offsets = _prefix_offsets(sizes)
+        slots_by_alloc = [[] for _ in sizes]
+        for slot in pack_slots:
+            slots_by_alloc[slot.alloc_index].append(slot)
+        self._reservation = self._driver.reserve(
+            sum(sizes), self._prop, self._device.index, self._granularity
+        )
+        try:
+            for offset, size, slots in zip(offsets, sizes, slots_by_alloc):
+                if slots:
+                    self._driver.prepare_allocation(self._device, size, slots)
+                self._handles.append(
+                    self._reservation.map(offset, size, retain_handle=True)
+                )
+                if not slots:
+                    # Replay fills these allocations directly after mapping.
+                    continue
+                alloc_base = self._reservation.base + offset
+                for slot in slots:
+                    dst = tensor_from_pointer(
+                        alloc_base + slot.offset,
+                        slot.nbytes,
+                        device_id=self._device.index,
+                    )
+                    pack_slot(slot, dst)
+                # Wait for the copies, then hand the replaced originals back
+                # to the driver so that they can back the next allocation.
+                torch.cuda.synchronize(self._device)
+                torch.cuda.empty_cache()
+        except BaseException:
+            self.close()
+            raise
+        self._alloc_sizes = list(sizes)
+        self._alloc_offsets = offsets
+        self.exported_bytes = sum(sizes)
+
+    def export_layout(self, entries: Dict[str, Dict[str, Any]]) -> VmmLayout:
+        """Capture this publication's tensor views and allocation sizes."""
+        layout = VmmLayout(alloc_sizes=list(self._alloc_sizes), entries=entries)
+        if set(layout.slots().values()) != self._mapped_slots:
+            raise ValueError("vmm_fd entries do not match the mapped slots")
+        return layout
+
+    def allocate_layout(self, layout: VmmLayout) -> None:
+        """Replay the packing on a fresh owner. Fill all slots before serving."""
+        if self._reservation is not None or self._mapped_slots is not None:
+            raise RuntimeError("vmm_fd state was already exported")
+        if self._device is None or self._granularity <= 0:
+            raise RuntimeError("vmm_fd layout replay requires an export backend")
+        slots = validate_vmm_layout(layout.entries, layout.alloc_sizes)
+        if any(size % self._granularity for size in layout.alloc_sizes):
+            raise ValueError(
+                "vmm_fd layout is incompatible with the destination's "
+                f"{self._granularity}-byte allocation granularity"
+            )
+        # The source may have rounded sizes to a larger granularity. Bound
+        # the complete reservation, including padding, before mapping any of it.
+        required = sum(layout.alloc_sizes)
+        if required:
+            torch.cuda.empty_cache()
+            free_bytes, _ = torch.cuda.mem_get_info(self._device)
+            if required > free_bytes:
+                raise RuntimeError(
+                    f"vmm_fd replay needs {required} bytes but only "
+                    f"{free_bytes} bytes are free"
+                )
+        self._allocate(layout.alloc_sizes)
+        self._mapped_slots = slots
+
+    def storage_views(self, layout: VmmLayout) -> Dict[str, torch.Tensor]:
+        """Borrow one flat uint8 tensor per slot until close(). Readers must
+        treat the tensors as read-only once the owner publishes them.
+        """
+        slots = layout.slots()
+        if (
+            layout.alloc_sizes != self._alloc_sizes
+            or set(slots.values()) != self._mapped_slots
+        ):
+            raise ValueError("vmm_fd layout does not match the mapped slots")
+        return {
+            key: tensor_from_pointer(
+                self._reservation.base + self._alloc_offsets[index] + offset,
+                size,
+                device_id=self._device.index,
+            )
+            for key, (index, offset, size) in slots.items()
+        }
 
     def _log_pack_plan(self, plan, free_bytes: int) -> None:
         """Log the sizes ``plan`` will allocate and the free device memory,
@@ -540,10 +617,11 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         sizes = result.get("allocation_sizes")
         # Reject a bad layout before reading any fd. Closing the socket makes
         # the kernel drop the fds still queued on it.
-        validate_vmm_layout(result["entries"], sizes)
+        slots = validate_vmm_layout(result["entries"], sizes)
         fds = recv_fds(sock, len(sizes))
         try:
             self._map_imported(fds, sizes)
+            self._mapped_slots = slots
         finally:
             for fd in fds:
                 os.close(fd)
@@ -619,6 +697,10 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         not be used afterwards."""
         self._storages.clear()
         self._handles = []
+        self._mapped_slots = None
+        self._alloc_sizes = []
+        self._alloc_offsets = []
+        self.exported_bytes = 0
         reservation, self._reservation = self._reservation, None
         if reservation is not None:
             reservation.close()

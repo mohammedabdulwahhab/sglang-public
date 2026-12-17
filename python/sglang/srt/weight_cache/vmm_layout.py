@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import bisect
 import dataclasses
+import sys
 from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
+import msgspec
 import torch
 
 # The CUDA caching allocator hands out blocks aligned to 512 bytes. Slots use
@@ -44,6 +46,34 @@ class VmmPackPlan:
     slots: List[VmmSlot]
     # Wire layout: one dict per tensor name, see plan_vmm_pack().
     entries: Dict[str, Dict[str, Any]]
+
+
+class VmmLayout(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """The portable part of a packed publication, without pointers or handles.
+
+    Allocation order and sizes determine offsets in the reservation. The same
+    entries used by fetch_state describe all tensor views, including aliases.
+    """
+
+    alloc_sizes: list[int]
+    entries: dict[str, dict[str, Any]]
+
+    def __post_init__(self):
+        validate_vmm_layout(self.entries, self.alloc_sizes)
+
+    def slots(self) -> dict[str, tuple[int, int, int]]:
+        """Identify storage by placement, independent of tensor names or order.
+
+        Only nonempty slots move bytes. Empty entries stay in the layout, and
+        neither alignment gaps nor allocation padding are part of a transfer.
+        """
+        # Nested metadata remains mutable after decoding. Validate it again
+        # before handing any byte ranges to a transport.
+        spans = validate_vmm_layout(self.entries, self.alloc_sizes)
+        return {
+            f"{index}:{offset}": (index, offset, size)
+            for index, offset, size in sorted(spans)
+        }
 
 
 def _align_up(value: int, alignment: int) -> int:
@@ -202,16 +232,21 @@ def plan_vmm_pack(
 
 def validate_vmm_layout(
     entries: Mapping[str, Mapping[str, Any]], alloc_sizes: Any
-) -> None:
+) -> set[tuple[int, int, int]]:
     """Check a received layout before any memory is mapped.
 
     Every slot must lie inside its allocation, every tensor inside its slot,
     and two different slots must not overlap. Raises ValueError otherwise.
+    Returns the unique nonempty (allocation, offset, size) byte ranges.
     """
     if not isinstance(alloc_sizes, (list, tuple)) or not all(
         _is_int(size) and size > 0 for size in alloc_sizes
     ):
         raise ValueError(f"invalid vmm_fd allocation sizes: {alloc_sizes!r}")
+    if sum(alloc_sizes) > sys.maxsize:
+        raise ValueError("vmm_fd reservation exceeds addressable memory")
+    if not isinstance(entries, Mapping):
+        raise ValueError("invalid vmm_fd entries")
 
     slots = set()
     for name, entry in entries.items():
@@ -258,12 +293,12 @@ def validate_vmm_layout(
                 f"vmm_fd entry {name!r} needs {needed} bytes but its storage "
                 f"has {nbytes}"
             )
-        slots.add((alloc_index, offset, nbytes))
+        if nbytes:
+            slots.add((alloc_index, offset, nbytes))
 
     by_alloc: Dict[int, List[Tuple[int, int]]] = {}
     for alloc_index, offset, nbytes in slots:
-        if nbytes:
-            by_alloc.setdefault(alloc_index, []).append((offset, nbytes))
+        by_alloc.setdefault(alloc_index, []).append((offset, nbytes))
     for alloc_index, spans in by_alloc.items():
         spans.sort()
         for (offset, nbytes), (next_offset, _) in zip(spans, spans[1:]):
@@ -273,6 +308,7 @@ def validate_vmm_layout(
                     f"[{offset}, {offset + nbytes}) and one starting at "
                     f"{next_offset}"
                 )
+    return slots
 
 
 def view_from_entry(
