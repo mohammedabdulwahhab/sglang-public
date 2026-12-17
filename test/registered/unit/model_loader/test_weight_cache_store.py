@@ -12,7 +12,7 @@ import msgspec
 import torch
 
 from sglang.srt.weight_cache import store as store_mod
-from sglang.srt.weight_cache.load_diff_format import storage_digests
+from sglang.srt.weight_cache.load_diff.format import storage_digests
 from sglang.srt.weight_cache.schema import SnapshotManifest, StorageMeta
 from sglang.srt.weight_cache.store import (
     Commit,

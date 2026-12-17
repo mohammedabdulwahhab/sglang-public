@@ -357,7 +357,7 @@ class StoreTransport(WeightTransport):
         }
         missing = [name for name in storages if name not in digests]
         if missing:
-            from .load_diff_format import storage_digests
+            from .load_diff.format import storage_digests
 
             found = storage_digests([storages[name] for name in missing])
             for name, digest in zip(missing, found):
@@ -486,7 +486,7 @@ class StoreTransport(WeightTransport):
 
     @staticmethod
     def _check(tensors: Dict[str, torch.Tensor], objects: Dict[str, str]) -> None:
-        from .load_diff_format import storage_digests
+        from .load_diff.format import storage_digests
 
         names = list(tensors)
         found = storage_digests([tensors[name] for name in names])
