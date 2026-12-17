@@ -854,6 +854,14 @@ class SnapshotLoader(BaseModelLoader):
             raise
         return manifest
 
+    def export_weights(self, exporter) -> str:
+        """Export the current owner publication. Optional for snapshot loaders."""
+        raise NotImplementedError(f"{type(self).__name__} does not export weights")
+
+    def import_weights(self, importer) -> SnapshotManifest:
+        """Bootstrap a new owner without constructing a model or loading raw weights."""
+        raise NotImplementedError(f"{type(self).__name__} does not import weights")
+
     def _discard_publication(
         self,
         *,
