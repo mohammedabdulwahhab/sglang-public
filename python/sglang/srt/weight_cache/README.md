@@ -4,6 +4,69 @@ This package provides SGLang's unified weight snapshot loading interface (`#5094
 
 A **snapshot** captures the already post-processed state of one rank after raw checkpoint loading and quantization `process_weights_after_loading()`. A snapshot reader constructs the model skeleton on `meta` (`_build_skeleton()`), attaches the owner's storages without re-running weight loading or post-processing, and verifies the result.
 
+## Bootstrap a daemon from a weight archive
+
+A weight archive lets a second daemon serve the same processed weights and
+allocation layout after the original daemon has exited. Use a new, trusted
+directory for each export. The first implementation supports single-node
+CUDA tensor parallelism with `vmm_fd` and the same TP size on both sides.
+
+```bash
+# Load and pack the checkpoint once, export it, then serve local engines.
+python -m sglang.srt.weight_cache.daemon \
+    --model-path Qwen/Qwen3-0.6B --tp-size 2 --weight-cache-transport vmm_fd \
+    --weight-cache-export file:///shared/qwen-tp2
+
+# On a compatible host, or after stopping the first daemon on these GPUs:
+python -m sglang.srt.weight_cache.daemon \
+    --weight-cache-import file:///shared/qwen-tp2
+```
+
+The archive supplies the rank count and load settings. Use `--base-gpu-id`
+and `--gpu-id-step` for local placement. Import skips model construction,
+checkpoint access, and post-processing. It recreates the packing in fresh
+exportable GPU allocations. Each rank reads into the final storage slots.
+No process addresses or file descriptors are reused.
+
+Start the engine as an ordinary `--weight-cache-mode client` with
+`--weight-cache-transport vmm_fd` and matching model and TP settings.
+The client still needs its model configuration, tokenizer, and checkpoint
+identity. A local checkpoint identity includes the resolved path and weight
+file metadata. Only the importing daemon can start with just the archive.
+
+### Archive contents and lifetime
+
+```text
+index.json              Committed once all ranks finish
+shards/<sha256>         One rank's LoadSpec, IPC manifest, VMM layout and object references
+objects/blake3/…        Content-addressed storage bytes
+```
+
+Copy the entire directory. Each tensor name points to a view of a storage
+slot. Tied weights share a slot. The archive includes each occupied slot
+once and omits allocation padding. The archive owns its files independently
+of the snapshot store's cache eviction policy.
+
+A failed export can leave uncommitted files. The importer requires the index,
+validates the rank metadata and byte digests, and waits for all local ranks
+before serving. A failed import stops startup. Only use archives from trusted
+writers. Checksums detect damage but cannot authenticate a writer.
+
+### GPU check
+
+Run from the repository root on a host with two GPUs. Repeat with
+`--tp-size 1` for a single GPU.
+
+```bash
+python test/manual/test_weight_cache_archive_e2e.py \
+    --model-path Qwen/Qwen3-0.6B --tp-size 2
+```
+
+The test hides its temporary checkpoint path during import. It compares
+live layouts and slot hashes, checks IPC hits on every rank, and compares
+greedy tokens from the source and replacement against a raw load. The
+multi-rank run also removes one shard and checks that no rank starts serving.
+
 ## Core Load-Diff Pipeline (Part D1)
 
 `load_diff` drives snapshot export on the owner and zero-post-processing installation on the reader using a single generic model walk (`load_diff.format.walk_model`) with no per-model code:
