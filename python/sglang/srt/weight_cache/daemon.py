@@ -3,7 +3,7 @@
 TP-sharded model weights in GPU memory and serves them via pluggable transport backends.
 
 Each GPU runs one daemon process for its TP rank. The daemon:
-1. Loads model weights from disk (full pipeline: disk → TP shard → quantize)
+1. Loads and post-processes a checkpoint or imports processed weights from an archive
 2. Exports every parameter/buffer through the selected transport
    (--weight-cache-transport): CUDA IPC handles (torch_ipc), or CUDA VMM
    allocations shared as file descriptors (vmm_fd)
@@ -28,6 +28,14 @@ Usage:
         --model-path /path/to/model --tp-size 16 \
         --nnodes 2 --node-rank 1 \
         --dist-init-method tcp://node0-ip:29500
+
+    # Export processed weights and keep serving:
+    python -m sglang.srt.weight_cache.daemon \
+        --model-path /path/to/model --tp-size 2 --weight-cache-transport vmm_fd \
+        --weight-cache-export file:///shared/weights
+
+    # Start a new daemon group from just the archive:
+    python -m sglang.srt.weight_cache.daemon --weight-cache-import file:///shared/weights
 
     # Or launch a single daemon for a specific rank:
     python -m sglang.srt.weight_cache.daemon \
@@ -94,6 +102,8 @@ logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
+
+    from .archive import StoreImporter
 
 # Per-connection timeout for the serial serve loop. A client exchange is tiny
 # (a config dict + IPC handle metadata), so this generous bound never trips a
@@ -189,6 +199,27 @@ class WeightCacheDaemonArgs:
         )
 
 
+@dataclasses.dataclass(frozen=True)
+class _ArchiveLaunch:
+    """Local placement and one index shared by all spawned archive workers.
+
+    Resolving ServerArgs would inspect a checkpoint, which may not exist here.
+    Import only needs the local launcher's rank geometry, never a model config.
+    """
+
+    importer: "StoreImporter"
+    ready: Any  # multiprocessing.Barrier
+    base_gpu_id: int
+    gpu_id_step: int
+    pp_size: int = 1
+    node_rank: int = 0
+    nnodes: int = 1
+
+    @property
+    def tp_size(self) -> int:
+        return self.importer.tp_size
+
+
 class WeightCacheDaemon:
     """Persistent GPU weight cache for a single TP rank.
 
@@ -200,29 +231,30 @@ class WeightCacheDaemon:
 
     def __init__(
         self,
-        server_args: "ServerArgs",
+        server_args: "ServerArgs | _ArchiveLaunch",
         gpu_id: int,
         tp_rank: int,
         pp_rank: int,
         dist_init_method: Optional[str] = None,
     ):
         self.server_args = server_args
-        # Resolution can still change fields read below (e.g. dtype), and the
-        # engine compares them via LoadSpec; a resolved record is kept as is.
-        server_args.resolve_once()
-        cfg = resolving_view(server_args)
-        self.model_path = cfg.model_path
         self.gpu_id = gpu_id
-        self.tp_size = cfg.tp_size
         self.tp_rank = tp_rank
-        self.pp_size = cfg.pp_size
         self.pp_rank = pp_rank
-        self.moe_a2a_backend = cfg.moe_a2a_backend
-        self.deepep_mode = cfg.deepep_mode
-        self.load_format = cfg.load_format
-        self.model_loader_extra_config = cfg.model_loader_extra_config
-        self.dist_init_method = dist_init_method
-        self.transport_name = resolve_daemon_transport(cfg.weight_cache_transport)
+        if isinstance(server_args, _ArchiveLaunch):
+            self.transport_name = VMM_FD_BACKEND
+        else:
+            server_args.resolve_once()
+            cfg = resolving_view(server_args)
+            self.model_path = cfg.model_path
+            self.tp_size = cfg.tp_size
+            self.pp_size = cfg.pp_size
+            self.moe_a2a_backend = cfg.moe_a2a_backend
+            self.deepep_mode = cfg.deepep_mode
+            self.load_format = cfg.load_format
+            self.model_loader_extra_config = cfg.model_loader_extra_config
+            self.dist_init_method = dist_init_method
+            self.transport_name = resolve_daemon_transport(cfg.weight_cache_transport)
 
         device_uuid = current_platform.get_device_uuid(gpu_id)
         self.socket_path = get_socket_path(device_uuid)
@@ -296,8 +328,8 @@ class WeightCacheDaemon:
             f"world_size={self.tp_size * self.pp_size})"
         )
 
-    def load(self):
-        """Full loading pipeline: disk → TP shard → quantize → export IPC handles."""
+    def load(self, *, export_path: Optional[str] = None):
+        """Load a checkpoint or reconstruct the local publication from an archive."""
         # Zero-copy IPC weight sharing requires a platform whose tensors can be
         # exported through multiprocessing reduction: CUDA-alike platforms
         # (CUDA / ROCm) via _share_cuda_, and NPU via native torch_npu reduction.
@@ -326,6 +358,21 @@ class WeightCacheDaemon:
 
         # Reduce thread contention during multi-process loading
         torch.set_num_threads(1)
+
+        if isinstance(self.server_args, _ArchiveLaunch):
+            from .ipc_loader import _IpcSnapshotLoader
+
+            loader = _IpcSnapshotLoader(
+                owner_backend=self.transport_backend, tp_rank=self.tp_rank
+            )
+            self.manifest = loader.import_weights(self.server_args.importer)
+            self.config = msgspec.to_builtins(loader.spec)
+            self.state_entries = loader.publisher.entries
+            self.preloaded_weights_bytes = loader.preloaded_weights_bytes
+            logger.info(
+                "Imported %d tensors from the weight archive", len(self.state_entries)
+            )
+            return
 
         # Lazy imports to avoid circular dependencies and speed up startup
         from sglang.srt.configs.device_config import DeviceConfig
@@ -440,6 +487,11 @@ class WeightCacheDaemon:
         if self.transport_name == VMM_FD_BACKEND:
             self._release_model_for_packing()
         self.manifest = loader.publish_snapshot()
+        if export_path is not None:
+            from .archive import StoreExporter
+
+            ref = loader.export_weights(StoreExporter(export_path))
+            logger.info("Exported weight archive to %s", ref)
         self.state_entries = loader.publisher.entries
         if self.transport_name == VMM_FD_BACKEND:
             # The packed weights live in cuMemCreate allocations, which the
@@ -702,13 +754,15 @@ class WeightCacheDaemon:
 
 
 def run_weight_cache_daemon(
-    server_args: "ServerArgs",
+    server_args: "ServerArgs | _ArchiveLaunch",
     gpu_id: int,
     tp_rank: int,
     pp_rank: int,
     dist_init_method: Optional[str] = None,
+    export_path: Optional[str] = None,
 ):
     """Entry point for running a weight cache daemon process."""
+
     logging.basicConfig(
         level=logging.INFO,
         format=f"%(asctime)s [Daemon gpu={gpu_id} tp_rank={tp_rank}] %(levelname)s %(message)s",
@@ -730,7 +784,24 @@ def run_weight_cache_daemon(
         dist_init_method=dist_init_method,
     )
 
-    daemon.load()
+    if isinstance(server_args, _ArchiveLaunch):
+        # The parent pinned a single archive index before spawning. A local
+        # barrier suffices here: no model, process groups or NCCL are needed.
+        try:
+            daemon.load()
+            server_args.ready.wait()
+            daemon.serve()
+        except BaseException:
+            server_args.ready.abort()
+            raise
+        finally:
+            daemon.shutdown()
+        return
+
+    if export_path is None:
+        daemon.load()
+    else:
+        daemon.load(export_path=export_path)
     timeout = resolving_view(server_args).weight_cache_timeout
     _await_cluster_ready_to_serve(timeout=timeout)
     if dist.get_world_size() > 1:
@@ -762,28 +833,30 @@ def _await_cluster_ready_to_serve(timeout: int) -> None:
 
 
 def spawn_weight_cache_daemon(
-    server_args: "ServerArgs",
+    server_args: "ServerArgs | _ArchiveLaunch",
     *,
     gpu_id: int,
     tp_rank: int,
     pp_rank: int,
-    dist_init_method: str,
+    dist_init_method: Optional[str],
+    export_path: Optional[str] = None,
 ):
-    """Start one daemon from the complete resolved server configuration."""
+    """Start a rank using the resolved checkpoint settings or the pinned archive index."""
     ctx = multiprocessing.get_context("spawn")
     proc = ctx.Process(
         target=run_weight_cache_daemon,
-        args=(server_args, gpu_id, tp_rank, pp_rank, dist_init_method),
+        args=(server_args, gpu_id, tp_rank, pp_rank, dist_init_method, export_path),
     )
     proc.start()
     return proc
 
 
 def launch_weight_cache_daemons(
-    server_args: "ServerArgs",
+    server_args: "ServerArgs | _ArchiveLaunch",
     dist_init_method: Optional[str] = None,
     timeout: int = 1800,
     force: bool = False,
+    export_path: Optional[str] = None,
 ):
     """Launch weight cache daemon processes for this node's PP×TP ranks.
 
@@ -792,8 +865,8 @@ def launch_weight_cache_daemons(
     mapping local gpu_id to the correct global (pp_rank, tp_rank).
 
     Uses ``multiprocessing`` with the ``spawn`` start method. The child starts
-    in a clean interpreter and receives the complete resolved ``ServerArgs``
-    through pickle, avoiding a second hand-maintained CLI configuration path.
+    in a clean interpreter and receives either the resolved ``ServerArgs``
+    for a checkpoint or the archive index and local placement for an import.
 
     Usage (single-node):
         python -m sglang.srt.weight_cache.daemon \\
@@ -814,8 +887,20 @@ def launch_weight_cache_daemons(
     """
     # Resolve here, as the engine does before it spawns its daemons: the rank
     # layout below and every child read the resolved record.
-    server_args.resolve_once()
-    cfg = resolving_view(server_args)
+    if isinstance(server_args, _ArchiveLaunch):
+        cfg = server_args
+    else:
+        server_args.resolve_once()
+        cfg = resolving_view(server_args)
+        if export_path is not None and (
+            cfg.nnodes != 1
+            or cfg.pp_size != 1
+            or resolve_daemon_transport(cfg.weight_cache_transport) != VMM_FD_BACKEND
+            or not current_platform.is_cuda()
+        ):
+            raise ValueError(
+                "Weight export requires single-node CUDA TP with --weight-cache-transport vmm_fd"
+            )
     import socket as sock_mod
 
     # Replicate _calculate_rank_ranges logic from engine.py
@@ -840,7 +925,7 @@ def launch_weight_cache_daemons(
         )
 
     # Auto-allocate a free port for the distributed init method
-    if dist_init_method is None:
+    if dist_init_method is None and not isinstance(cfg, _ArchiveLaunch):
         with sock_mod.socket(sock_mod.AF_INET, sock_mod.SOCK_STREAM) as s:
             s.bind(("127.0.0.1", 0))
             free_port = s.getsockname()[1]
@@ -861,6 +946,7 @@ def launch_weight_cache_daemons(
                 current_platform.get_device_uuid(gpu_id), force=force
             )
 
+    worker_options = {} if export_path is None else {"export_path": export_path}
     procs = []
     for pp_rank in pp_rank_range:
         for tp_rank in tp_rank_range:
@@ -878,6 +964,7 @@ def launch_weight_cache_daemons(
                 tp_rank=tp_rank,
                 pp_rank=pp_rank,
                 dist_init_method=dist_init_method,
+                **worker_options,
             )
             procs.append(proc)
             logger.info(
@@ -972,10 +1059,74 @@ def launch_weight_cache_daemons(
         )
 
 
-if __name__ == "__main__":
-    worker_parser = argparse.ArgumentParser(add_help=False)
+def _launch_archive(worker_ns: argparse.Namespace, server_argv: list[str]) -> None:
+    from .archive import StoreImporter
+
+    placement = argparse.ArgumentParser(
+        description="Start a local WCD group from a weight archive"
+    )
+    placement.add_argument("--base-gpu-id", type=int, default=0)
+    placement.add_argument("--gpu-id-step", type=int, default=1)
+    local = placement.parse_args(server_argv)
+    importer = StoreImporter(worker_ns.weight_cache_import)
+    if not current_platform.is_cuda():
+        placement.error("Weight import requires CUDA")
+    if (
+        local.base_gpu_id < 0
+        or local.gpu_id_step < 1
+        or worker_ns.timeout <= 0
+        or local.base_gpu_id + (importer.tp_size - 1) * local.gpu_id_step
+        >= torch.cuda.device_count()
+    ):
+        placement.error(
+            "Invalid timeout or insufficient local GPUs for the weight archive"
+        )
+    launch_weight_cache_daemons(
+        _ArchiveLaunch(
+            importer,
+            multiprocessing.get_context("spawn").Barrier(
+                importer.tp_size, timeout=worker_ns.timeout
+            ),
+            local.base_gpu_id,
+            local.gpu_id_step,
+        ),
+        timeout=worker_ns.timeout,
+        force=worker_ns.force,
+    )
+
+
+def main(argv=None):
+    worker_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    archive = worker_parser.add_mutually_exclusive_group()
+    archive.add_argument(
+        "--weight-cache-export",
+        metavar="DIRECTORY",
+        help="Save a vmm_fd publication to a new archive and continue serving.",
+    )
+    archive.add_argument(
+        "--weight-cache-import",
+        metavar="DIRECTORY",
+        help="Start all TP ranks from a committed archive. No checkpoint is needed.",
+    )
     WeightCacheDaemonArgs.add_cli_args(worker_parser)
-    worker_ns, server_argv = worker_parser.parse_known_args()
+    worker_ns, server_argv = worker_parser.parse_known_args(argv)
+    if "--help" in server_argv or "-h" in server_argv:
+        worker_parser.print_help()
+
+    if (
+        worker_ns.weight_cache_import is not None
+        or worker_ns.weight_cache_export is not None
+    ):
+        if (
+            worker_ns.gpu_id is not None
+            or worker_ns.tp_rank is not None
+            or worker_ns.pp_rank
+            or worker_ns.dist_init_method is not None
+        ):
+            worker_parser.error("Weight archives use the single-node launcher")
+    if worker_ns.weight_cache_import is not None:
+        _launch_archive(worker_ns, server_argv)
+        return
 
     from sglang.srt.server_args import prepare_server_args
 
@@ -1008,5 +1159,10 @@ if __name__ == "__main__":
             server_args,
             dist_init_method=daemon_args.dist_init_method,
             timeout=daemon_args.timeout,
+            export_path=worker_ns.weight_cache_export,
             force=daemon_args.force,
         )
+
+
+if __name__ == "__main__":
+    main()
