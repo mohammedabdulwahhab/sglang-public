@@ -28,7 +28,9 @@ from sglang.srt.model_loader.loader import (
 from sglang.srt.platforms import current_platform
 
 from .config import build_load_spec, path_checkpoint_id
+from .coordinator import RankMessage
 from .protocol import (
+    IPC_TENSORS_FORMAT,
     PROTOCOL_VERSION,
     check_ipc_quant_support,
     get_socket_path,
@@ -95,11 +97,6 @@ def _daemon_alive(pid: int) -> bool:
 _LOADED_MODEL_TRANSPORTS: List[WeightCacheTransportBackend] = []
 
 
-# This wire format carries the existing daemon's named tensors. It cannot
-# describe arbitrary post-load Python state or attest to raw-load equivalence.
-_IPC_FORMAT = b"ipc-tensors-v1"
-
-
 def _named_buffers(model: nn.Module):
     # Visit a shared module (e.g. one RoPE cache for every layer) only once,
     # but retain each name when a buffer is registered in multiple places.
@@ -153,7 +150,7 @@ class _IpcTransport(WeightTransport):
                 and getattr(param, "is_shuffled", False) is True
             ]
         return Exported(
-            storages=tensors, shared=frozenset(params), load_diff=_IPC_FORMAT
+            storages=tensors, shared=frozenset(params), load_diff=IPC_TENSORS_FORMAT
         )
 
     def publish(self, *, storages, storages_meta):
@@ -190,10 +187,11 @@ class _IpcTransport(WeightTransport):
 class _IpcSnapshotLoader(SnapshotLoader):
     """A daemon owns a single immutable publication for its lifetime."""
 
-    def __init__(self, raw_loader, *, owner_backend, owner_sync):
+    def __init__(self, raw_loader=None, *, owner_backend, owner_sync=None, tp_rank=0):
         # Keep the original format in the pre-load agreement, including
         # formats that select the same files but use different collectives.
-        config = raw_loader.load_config
+        config = raw_loader.load_config if raw_loader is not None else LoadConfig()
+        self._tp_rank = tp_rank
         super().__init__(
             dataclasses.replace(config, fallback_load_format=config.load_format),
             owner=True,
@@ -204,7 +202,81 @@ class _IpcSnapshotLoader(SnapshotLoader):
         self._manifest: Optional[SnapshotManifest] = None
 
     def _sync(self, *, group, message, close_on_error=True):
+        if self._owner_sync is None:
+            raise RuntimeError("This loader was created for archive import only")
         return self._owner_sync(message)
+
+    def _archive_backend(self):
+        if self.publisher.backend.name != VMM_FD_BACKEND:
+            raise ValueError("Weight export and import require vmm_fd")
+        return self.publisher.backend
+
+    def export_weights(self, exporter) -> str:
+        """Make the archive visible only after every TP rank staged its shard."""
+        if self._manifest is None:
+            raise RuntimeError("Publish a snapshot before exporting weights")
+        backend = self._archive_backend()
+        if self._owner_sync is None:
+            raise RuntimeError("Export requires a publication group")
+        spec = self.spec
+        try:
+            digest = exporter.export(
+                self._manifest, backend, spec, self.publisher.entries
+            )
+            message = RankMessage(
+                agree=msgspec.msgpack.encode(
+                    (
+                        exporter.ref,
+                        self._manifest.version,
+                        spec.digest(include_rank=False),
+                    )
+                ),
+                payload=digest,
+            )
+        except Exception as exc:
+            message = RankMessage(error=repr(exc))
+        peers = self._sync(group=None, message=message)
+
+        def commit():
+            if spec.tp_rank == 0:
+                exporter.commit(
+                    spec, [peer.payload for peer in peers], self._manifest.version
+                )
+
+        self._sync_call(
+            group=None,
+            fn=commit,
+            what="Weight archive commit failed",
+            close_on_error=False,
+        )
+        return exporter.ref
+
+    def import_weights(self, importer) -> SnapshotManifest:
+        """Rebuild this rank's IPC publication in a fresh local backend."""
+        if self._manifest is not None or self._pending_publish is not None:
+            raise RuntimeError("Weight import requires a fresh IPC publisher")
+        backend = self._archive_backend()
+        uuid = current_platform.get_device_uuid(torch.cuda.current_device())
+        shard = importer.import_into(backend, rank=self._tp_rank)
+        try:
+            local = {
+                name: msgspec.structs.replace(meta, device_uuid=uuid)
+                for name, meta in shard.manifest.storages.items()
+            }
+            self._manifest = msgspec.structs.replace(
+                shard.manifest, storages=local, version=importer.local_version
+            )
+            self.spec = shard.spec
+            self.publisher.entries = shard.layout.entries
+            self.has_shared_weights = any(
+                m.sharing == "shared_ro" for m in local.values()
+            )
+            self.preloaded_weights_bytes = backend.exported_bytes
+            self._transport = self.publisher
+            return self._manifest
+        except BaseException:
+            backend.close()
+            raise
 
     def _read_marker(self, *, group_tag):
         return None  # A new daemon always loads its own checkpoint.

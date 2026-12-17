@@ -27,6 +27,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# The daemon's named tensor publication. It cannot describe arbitrary
+# post-load Python state or attest to raw-load equivalence.
+IPC_TENSORS_FORMAT = b"ipc-tensors-v1"
+
 
 def load_spec_mismatches(
     ours: Dict[str, Any], theirs: Dict[str, Any]
