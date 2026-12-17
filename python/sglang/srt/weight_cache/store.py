@@ -422,20 +422,48 @@ class StoreTransport(WeightTransport):
     def fetch(
         self, *, manifest: SnapshotManifest, device: torch.device
     ) -> Dict[str, torch.Tensor]:
-        source = manifest.source
+        def allocate() -> Dict[str, torch.Tensor]:
+            # The caller owns the rank's CUDA device and memory-saver region.
+            # Worker threads only read into what is allocated here.
+            return {
+                name: torch.empty(
+                    meta.nbytes,
+                    dtype=torch.uint8,
+                    device=device if meta.device != "cpu" else torch.device("cpu"),
+                )
+                for name, meta in manifest.storages.items()
+            }
+
+        return self.fetch_into(
+            source=manifest.source, storages_meta=manifest.storages, out=allocate
+        )
+
+    def fetch_into(
+        self,
+        *,
+        source: Dict[str, Any],
+        storages_meta: Dict[str, StorageMeta],
+        out: Dict[str, torch.Tensor] | Callable[[], Dict[str, torch.Tensor]],
+    ) -> Dict[str, torch.Tensor]:
+        """Fill disjoint caller-owned byte buffers and verify their digests.
+
+        A factory defers allocation until all object sizes have been checked.
+        The caller must discard the buffers on failure, as reads may have
+        already written part of the data.
+        """
         if source.get("kind") != SOURCE_KIND or source.get("format") != SOURCE_FORMAT:
             raise RuntimeError(
                 f"not a snapshot this store transport reads: kind "
                 f"{source.get('kind')!r}, format {source.get('format')!r}"
             )
         objects = source.get("objects")
-        if not isinstance(objects, dict) or set(objects) != set(manifest.storages):
+        if not isinstance(objects, dict) or set(objects) != set(storages_meta):
             raise RuntimeError("the store's objects are not the manifest's storages")
         # Everything is checked against the files before a byte is allocated: a
         # manifest that asks for more than the store holds must not take the
         # device's memory first.
         keys = {}
-        for name, meta in manifest.storages.items():
+        for name, meta in storages_meta.items():
             meta_digest = getattr(meta, "digest", None)
             if meta_digest is not None and meta_digest != objects[name]:
                 raise RuntimeError(
@@ -449,25 +477,14 @@ class StoreTransport(WeightTransport):
                     f"storage {name}: the store's object has {size} bytes, the "
                     f"manifest says {meta.nbytes}"
                 )
-        # The rank's device, and its allocations, belong to the calling thread
-        # (its current CUDA device, its memory-saver region): the workers only
-        # read into what is allocated here.
-        target = torch.device(device)
-        if target.type == "cuda" and target.index is None:
-            target = torch.device("cuda", torch.cuda.current_device())
         tic = time.perf_counter()
-        out = {
-            name: torch.empty(
-                meta.nbytes,
-                dtype=torch.uint8,
-                device=target if meta.device != "cpu" else torch.device("cpu"),
-            )
-            for name, meta in manifest.storages.items()
-        }
+        if callable(out):
+            out = out()
+        self._check_destinations(out, storages_meta)
         with concurrent.futures.ThreadPoolExecutor(self._threads) as pool:
             list(pool.map(lambda name: self._read(keys[name], out[name]), list(out)))
         self._check(out, objects)
-        if target.type == "cuda":
+        for target in {t.device for t in out.values() if t.is_cuda}:
             torch.cuda.synchronize(target)
         logger.info(
             "[weight_cache] store: fetched %d storages (%d bytes) in %.1fs",
@@ -477,6 +494,35 @@ class StoreTransport(WeightTransport):
         )
         return out
 
+    @staticmethod
+    def _check_destinations(
+        out: Dict[str, torch.Tensor], storages_meta: Dict[str, StorageMeta]
+    ) -> None:
+        if out.keys() != storages_meta.keys():
+            raise ValueError("destination keys do not match the stored objects")
+        spans = {}
+        for name, tensor in out.items():
+            nbytes = storages_meta[name].nbytes
+            if (
+                tensor.dtype != torch.uint8
+                or tensor.shape != (nbytes,)
+                or not tensor.is_contiguous()
+                or tensor.is_meta
+            ):
+                raise ValueError(
+                    f"destination {name} must be a flat contiguous uint8 tensor "
+                    f"of {nbytes} bytes"
+                )
+            # Independent workers must not race on aliased destinations.
+            start = tensor.data_ptr()
+            spans.setdefault(tensor.device, []).append((start, start + nbytes))
+        for ranges in spans.values():
+            ranges.sort()
+            for (_, end), (start, _) in zip(ranges, ranges[1:]):
+                if start < end:
+                    raise ValueError("store destination buffers overlap")
+
+    @torch.inference_mode()
     def _read(self, key: str, out: torch.Tensor) -> None:
         offset = 0
         for piece in self._store.read_into(key, out.numel()):
